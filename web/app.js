@@ -9,7 +9,7 @@ const LEVEL_NAMES = ["Postcode area", "Postcode district", "Postcode sector", "P
 const FACETS = [
   { key: "size", param: "size", short: "s", title: "Company size" },
   { key: "type", param: "type", short: "t", title: "Legal type" },
-  { key: "sic", param: "sic", short: "i", title: "Industry (first SIC code)", collapsed: true },
+  { key: "sic", param: "sic", short: "ind", title: "Industry (first SIC code)", collapsed: true, tree: true },
 ];
 const EMPTY = { type: "FeatureCollection", features: [] };
 const BLANK_STYLE = { version: 8, sources: {}, layers: [{ id: "bg", type: "background", paint: { "background-color": "#e8edf3" } }] };
@@ -28,7 +28,9 @@ const state = {
   active: false,
   hideCrowded: false,
 };
-let legend = null;      // { size: [...], type: [...], sic: [...] }
+let legend = null;      // { size: [...], type: [...], sic: [...] }; sic is the sections, used to colour pins
+let industry = null;    // the section > division > code tree for the Industry layer (see indexIndustry)
+const nodeIds = new Map();   // tree checkbox "s:J" / "d:62" / "c:62012" / "n:0" -> the SIC codes under it
 let levelStarts = [7, 10, 13.5];
 let map = null;
 let pointsAbort = null;
@@ -51,17 +53,12 @@ async function getJSON(url, opts) {
 // ------------------------------------------------------------------ URL hash state
 function readHash() {
   const p = new URLSearchParams(location.hash.slice(1));
-  const out = { sel: {} };
+  const out = { raw: {} };   // raw[facet] is the facet's value as written in the hash ("none", "0,2", "J,62,62012")
   const ll = (p.get("ll") || "").split(",").map(Number);
   if (ll.length === 2 && ll.every(Number.isFinite)) out.center = [ll[1], ll[0]];
   if (p.has("z") && Number.isFinite(Number(p.get("z")))) out.zoom = Number(p.get("z"));
   if (["size", "type", "sic"].includes(p.get("by"))) out.by = p.get("by");
-  for (const f of FACETS) {
-    if (p.has(f.short)) {
-      const v = p.get(f.short);
-      out.sel[f.key] = v === "none" ? [] : v.split(",").map(Number).filter(Number.isInteger);
-    }
-  }
+  for (const f of FACETS) if (p.has(f.short)) out.raw[f.key] = p.get(f.short);
   out.active = p.get("a") === "1";
   out.hide = p.get("h") === "1";
   return out;
@@ -72,12 +69,113 @@ function writeHash() {
   const c = map.getCenter();
   const p = new URLSearchParams({ ll: `${c.lat.toFixed(4)},${c.lng.toFixed(4)}`, z: map.getZoom().toFixed(2), by: state.colourBy });
   for (const f of FACETS) {
-    const s = state.sel[f.key];
-    if (s.size < legend[f.key].length) p.set(f.short, s.size ? [...s].sort((a, b) => a - b).join(",") : "none");
+    const v = facetValue(f);
+    if (v !== null) p.set(f.short, v);
   }
   if (state.active) p.set("a", "1");
   if (state.hideCrowded) p.set("h", "1");
   history.replaceState(null, "", "#" + p.toString());
+}
+
+// ----------------------------------------------------------------- industry selection
+// The Industry layer is a tree: section (J) > division (62) > code (62012). state.sel.sic holds the codes
+// that are switched on (0 stands for "no usable industry"), so every node's state is just "how many of my
+// codes are selected". On the wire and in the URL a selection is the fewest tokens that say the same thing:
+// a section letter, a two-digit division, a five-digit code, or "_" for no industry.
+const code5 = (id) => String(id).padStart(5, "0");
+
+function indexIndustry(tree) {
+  nodeIds.clear();
+  for (const s of tree.sections) {
+    for (const d of s.divisions) {
+      d.ids = d.codes.map((c) => c.id);
+      nodeIds.set("d:" + d.code, d.ids);
+      for (const c of d.codes) nodeIds.set("c:" + c.id, [c.id]);
+    }
+    s.ids = s.divisions.flatMap((d) => d.ids);
+    nodeIds.set("s:" + s.key, s.ids);
+  }
+  nodeIds.set("n:0", [0]);
+  tree.all = [0, ...tree.sections.flatMap((s) => s.ids)];
+  return tree;
+}
+
+function sicTokens(sel) {
+  const out = [];
+  for (const s of industry.sections) {
+    const picked = s.ids.filter((id) => sel.has(id)).length;
+    if (picked === s.ids.length) { out.push(s.key); continue; }
+    if (!picked) continue;
+    for (const d of s.divisions) {
+      const n = d.ids.filter((id) => sel.has(id)).length;
+      if (n === d.ids.length) out.push(d.code);
+      else for (const id of d.ids) if (sel.has(id)) out.push(code5(id));
+    }
+  }
+  if (sel.has(0)) out.push("_");
+  return out.join(",");
+}
+
+function sicFromTokens(raw) {
+  const sel = new Set();
+  const known = new Set(industry.all);
+  for (const t of raw.split(",")) {
+    if (t === "_") sel.add(0);
+    else if (/^[A-Z]$/.test(t)) nodeIds.get("s:" + t)?.forEach((id) => sel.add(id));
+    else if (/^\d\d$/.test(t)) nodeIds.get("d:" + t)?.forEach((id) => sel.add(id));
+    else if (/^\d{5}$/.test(t) && known.has(Number(t))) sel.add(Number(t));
+  }
+  return sel;
+}
+
+const facetTotal = (f) => f.tree ? industry.all.length : legend[f.key].length;
+const facetIds = (f) => f.tree ? industry.all : legend[f.key].map((x) => x.id);
+
+// A facet's value for the URL hash and the API, or null when every option is on (no restriction).
+function facetValue(f) {
+  const s = state.sel[f.key];
+  if (s.size >= facetTotal(f)) return null;
+  if (!s.size) return "none";
+  return f.tree ? sicTokens(s) : [...s].sort((a, b) => a - b).join(",");
+}
+
+// What the URL hash says a facet's selection is; a missing value means everything is on.
+function decodeSel(f, raw) {
+  if (raw === undefined) return new Set(facetIds(f));
+  if (raw === "none") return new Set();
+  if (f.tree) return sicFromTokens(raw);
+  const all = facetIds(f);
+  return new Set(raw.split(",").map(Number).filter((i) => all.includes(i)));
+}
+
+function industryHtml() {
+  const cnt = (n) => `<span class="cnt">${compact(n)}</span>`;
+  const leaf = (c) => `<label class="opt leaf" title="${code5(c.id)} · ${esc(c.label)} (${num(c.n)} on the map)">
+      <input type="checkbox" data-node="c:${c.id}"><span class="lbl"><span class="code">${code5(c.id)}</span> ${esc(c.label)}</span>${cnt(c.n)}</label>`;
+  const division = (d) => `<details class="node">
+      <summary><label class="opt" title="Division ${d.code} · ${esc(d.label)} (${num(d.n)} on the map)">
+        <input type="checkbox" data-node="d:${d.code}"><span class="lbl"><span class="code">${d.code}</span> ${esc(d.label)}</span>${cnt(d.n)}</label></summary>
+      <div class="kids">${d.codes.map(leaf).join("")}</div></details>`;
+  const section = (s) => `<details class="node top">
+      <summary><label class="opt" title="Section ${s.key} · ${esc(s.label)} (${num(s.n)} on the map)">
+        <input type="checkbox" data-node="s:${s.key}"><span class="sw" style="--c:${s.colour}"></span>
+        <span class="lbl">${s.key} · ${esc(s.label)}</span>${cnt(s.n)}</label></summary>
+      <div class="kids">${s.divisions.map(division).join("")}</div></details>`;
+  const none = industry.none;
+  return `<div class="tree">${industry.sections.map(section).join("")}
+    <label class="opt none" title="Dormant (99999), 'None Supplied' or an old 4-digit SIC 2003 code">
+      <input type="checkbox" data-node="n:0"><span class="sw" style="--c:${none.colour}"></span><span class="lbl">${esc(none.label)}</span></label></div>`;
+}
+
+// Tick, untick or half-tick (indeterminate) every tree checkbox to match state.sel.sic.
+function syncIndustry(wrap) {
+  const sel = state.sel.sic;
+  wrap.querySelectorAll("input[data-node]").forEach((cb) => {
+    const ids = nodeIds.get(cb.dataset.node);
+    const n = ids.reduce((k, id) => k + (sel.has(id) ? 1 : 0), 0);
+    cb.checked = n === ids.length;
+    cb.indeterminate = n > 0 && n < ids.length;
+  });
 }
 
 // ---------------------------------------------------------------------- filters UI
@@ -85,13 +183,36 @@ function buildFilters() {
   const host = $("#facet-groups");
   host.innerHTML = "";
   for (const f of FACETS) {
-    const items = legend[f.key];
+    const items = f.tree ? [] : legend[f.key];
     const wrap = document.createElement(f.collapsed ? "details" : "div");
     wrap.className = "group";
     wrap.dataset.facet = f.key;
-    if (f.collapsed && state.sel[f.key].size < items.length) wrap.open = true;
+    if (f.collapsed && state.sel[f.key].size < facetTotal(f)) wrap.open = true;
     const head = `<div class="head"><h2>${esc(f.title)}</h2>
         <span class="links"><button type="button" data-all="1">All</button><button type="button" data-all="0">None</button></span></div>`;
+    if (f.tree) {
+      wrap.innerHTML = `<summary>${head}</summary>` + industryHtml();
+      syncIndustry(wrap);
+      // Open the branches that hold a partial selection, so a shared link shows where the filter sits.
+      wrap.querySelectorAll("details.node").forEach((d) => { d.open = d.querySelector("input[data-node]").indeterminate; });
+      wrap.addEventListener("change", (e) => {
+        const cb = e.target.closest("input[data-node]");
+        if (!cb) return;
+        for (const id of nodeIds.get(cb.dataset.node)) cb.checked ? state.sel.sic.add(id) : state.sel.sic.delete(id);
+        syncIndustry(wrap);
+        filtersChanged();
+      });
+      wrap.addEventListener("click", (e) => {
+        const b = e.target.closest("button[data-all]");
+        if (!b) return;
+        e.preventDefault();
+        state.sel.sic = new Set(b.dataset.all === "1" ? industry.all : []);
+        syncIndustry(wrap);
+        filtersChanged();
+      });
+      host.append(wrap);
+      continue;
+    }
     wrap.innerHTML = (f.collapsed ? `<summary>${head}</summary>` : head) + items.map((it) => `
       <label class="opt" title="${esc(it.hint)}">
         <input type="checkbox" value="${it.id}" ${state.sel[f.key].has(it.id) ? "checked" : ""}>
@@ -123,8 +244,8 @@ function markColourBy() {
 
 function facetParams(p, { includeStatus = true } = {}) {
   for (const f of FACETS) {
-    const s = state.sel[f.key];
-    if (s.size < legend[f.key].length) p.set(f.param, s.size ? [...s].sort((a, b) => a - b).join(",") : "none");
+    const v = facetValue(f);
+    if (v !== null) p.set(f.param, v);
   }
   if (includeStatus && state.active) p.set("active", "true");
   return p;
@@ -298,6 +419,17 @@ const shortName = (name) => String(name || "").replace(/\s+(LIMITED|LTD\.?)\s*$/
 // Website check: name plus postcode, which Google treats as a soft hint.
 const googleUrl = (name, postcode) => searchUrl(`"${shortName(name)}"${postcode ? " " + postcode : ""}`);
 
+// Companies House record, and Google Maps links built with the keyless Maps URLs scheme. The maps
+// search shows the business listing (website, photos, Street View) when Google has one for the
+// name and postcode. Street View opens at the postcode centroid, which is near the address, not on it.
+const chUrl = (number) => "https://find-and-update.company-information.service.gov.uk/company/" + encodeURIComponent(number);
+const mapsUrl = (name, postcode) =>
+  "https://www.google.com/maps/search/?api=1&query=" + encodeURIComponent(`${shortName(name)}${postcode ? ", " + postcode : ""}`);
+const streetViewUrl = (lat, lng) =>
+  lat == null || lng == null ? "" : `https://www.google.com/maps/@?api=1&map_action=pano&viewpoint=${lat},${lng}`;
+const extLink = (href, label, title, cls = "") => href
+  ? `<a ${cls ? `class="${cls}" ` : ""}href="${esc(href)}" target="_blank" rel="noopener noreferrer" title="${esc(title)}">${label}&nbsp;&nearr;</a>` : "";
+
 // Deep dive: name plus a term the user can change (default "careers"). No postcode: the registered
 // office is often an accountant's, and the term is what narrows the results.
 const diveTerm = () => ($("#dive-term")?.value || "").trim() || DIVE_DEFAULT;
@@ -326,6 +458,62 @@ function initDive() {
 const diveLink = (name, cls, body) => `<a class="${cls}" data-dive data-name="${esc(name)}" href="${esc(diveUrl(name))}"
   target="_blank" rel="noopener noreferrer" title="Search Google for this company plus your deep-dive term (opens a new tab)"
   aria-label="Search Google for ${esc(name)} ${esc(diveTerm())}">${body}</a>`;
+
+// Websites, best-effort and loaded after the list so they never delay it. The server matches company
+// names against open data in tiers (webfind.py): the local OpenStreetMap and Overture databases answer
+// at once, then the live OpenStreetMap service is asked about the companies still unmatched.
+// "likely" means the names only partly agree, so the link carries a "?".
+const SITE_SOURCE = { osm: "OpenStreetMap", overture: "Overture Maps", overpass: "OpenStreetMap (live)" };
+let websiteSources = {};   // which website sources the server has, from /api/map/legend
+const siteHost = (url) => { try { return new URL(url).hostname.replace(/^www\./, ""); } catch { return url; } };
+const siteLink = (w) => `<a class="site${w.match === "likely" ? " maybe" : ""}" href="${esc(w.url)}" target="_blank" rel="noopener noreferrer"
+  title="${w.match === "exact" ? "Website" : "Possible website, check it is the right business"} from ${esc(SITE_SOURCE[w.source] || "open data")} (matched &ldquo;${esc(w.matched)}&rdquo;)">${
+    esc(siteHost(w.url))}${w.match === "likely" ? "?" : ""}&nbsp;&nearr;</a>`;
+
+async function fetchWebsites(code, numbers, tier) {
+  try {
+    return await getJSON(`/api/map/place/${encodeURIComponent(code)}/websites?tier=${tier}&numbers=${numbers.map(encodeURIComponent).join(",")}`);
+  } catch (err) { return { status: "unavailable", tier, reason: err.message, results: {}, sources: [] }; }
+}
+
+// Local tier first, then live for whatever is still unmatched. onResults(results) gets each batch of
+// hits; onStatus({ local, live }) says how it went, with live null (not needed) or "pending".
+async function lookupWebsites(code, numbers, { isCurrent, onResults, onStatus }) {
+  const local = await fetchWebsites(code, numbers, "local");
+  if (!isCurrent()) return;
+  onResults(local.results);
+  const missing = numbers.filter((n) => !local.results[n]);
+  if (!missing.length || !websiteSources.live || local.status === "no_location") return onStatus({ local, live: null });
+  onStatus({ local, live: "pending" });
+  const live = await fetchWebsites(code, missing, "live");
+  if (!isCurrent()) return;
+  onResults(live.results);
+  onStatus({ local, live });
+}
+
+function addWebsites(code, numbers) {
+  const rows = () => document.querySelectorAll("#place-list .co-row").length;
+  return lookupWebsites(code, numbers, {
+    isCurrent: () => place && place.code === code,   // false once the user moves on
+    onResults: (results) => {
+      for (const [number, hit] of Object.entries(results)) {
+        const links = document.querySelector(`#place-list .co-row[data-number="${CSS.escape(number)}"] .co-links`);
+        if (links && !links.querySelector(".site")) links.insertAdjacentHTML("afterbegin", siteLink(hit));
+      }
+    },
+    onStatus: ({ local, live }) => {
+      const note = $("#web-note");
+      if (!note) return;
+      const found = document.querySelectorAll("#place-list .site").length;
+      let text = local.status === "no_location" ? "" : `Websites found: ${found} of ${rows()} listed.`;
+      if (local.status === "unavailable") text += ` Local website data unavailable (${local.reason}).`;
+      else if (local.status === "ok" && !local.sources.length) text += " No local website data is built yet (see the README).";
+      if (live === "pending") text += " Checking OpenStreetMap live for the rest…";
+      else if (live?.status === "unavailable") text += ` Live OpenStreetMap lookup unavailable (${live.reason || "no reason given"}).`;
+      note.textContent = text ? `${text} A missing link does not mean the company has no website.` : "";
+    },
+  });
+}
 
 function showPanel(view) {
   $("#detail").hidden = false;
@@ -364,16 +552,25 @@ async function loadPlace(code, offset) {
     const filtered = r.place_total != null && r.total !== r.place_total;
     view.innerHTML = `<h3>${esc(r.postcode)}</h3>
       <p class="sub">${num(r.total)} ${r.total === 1 ? "company matches" : "companies match"} your layers${
-        filtered ? ` (${num(r.place_total)} registered here)` : ""}</p><div id="place-list"></div><div id="place-more"></div>`;
+        filtered ? ` (${num(r.place_total)} registered here)` : ""}</p>
+      <p class="sub" id="web-note">Looking for websites…</p><div id="place-list"></div><div id="place-more"></div>`;
   }
   const colours = legend.size.map((x) => x.colour);
+  const sv = streetViewUrl(r.lat, r.lng);   // one location for the whole postcode
   $("#place-list").insertAdjacentHTML("beforeend", r.companies.map((c) => `
-    <div class="co-row">
-      <button type="button" class="co" data-number="${esc(c.number)}">
-        <div class="name">${esc(c.name)}</div>
-        <div class="sub"><span class="chip" style="--c:${colours[c.size_id]}">${esc(c.size)}</span>
-          ${esc(c.status)} · ${esc(c.number)}${c.industry && c.industry !== "None Supplied" ? "<br>" + esc(c.industry) : ""}</div>
-      </button>
+    <div class="co-row" data-number="${esc(c.number)}">
+      <div class="co-main">
+        <button type="button" class="co" data-number="${esc(c.number)}">
+          <div class="name">${esc(c.name)}</div>
+          <div class="sub"><span class="chip" style="--c:${colours[c.size_id]}">${esc(c.size)}</span>
+            ${esc(c.status)} · ${esc(c.number)}${c.industry && c.industry !== "None Supplied" ? "<br>" + esc(c.industry) : ""}</div>
+        </button>
+        <div class="co-links">
+          ${extLink(chUrl(c.number), "Companies House", "Companies House record (opens a new tab)")}
+          ${extLink(mapsUrl(c.name, r.postcode), "Maps", "Google Maps listing for this name and postcode (opens a new tab)")}
+          ${extLink(sv, "Street View", "Street View near this postcode (opens a new tab)")}
+        </div>
+      </div>
       <div class="web-col">
         <a class="web" href="${esc(googleUrl(c.name, r.postcode))}" target="_blank" rel="noopener noreferrer"
            title="Search Google for this company (opens a new tab)" aria-label="Search Google for ${esc(c.name)}">Google&nbsp;&nearr;</a>
@@ -382,6 +579,7 @@ async function loadPlace(code, offset) {
     </div>`).join(""));
   $("#place-more").innerHTML = place.offset < r.total
     ? `<button type="button" class="icon-btn more">Show more (${num(r.total - place.offset)} left)</button>` : "";
+  if (r.companies.length) addWebsites(code, r.companies.map((c) => c.number));
 }
 
 async function openCompany(number, { backTo = null, fly = false } = {}) {
@@ -415,14 +613,34 @@ async function openCompany(number, { backTo = null, fly = false } = {}) {
       ${row("Origin", c.country_of_origin && c.country_of_origin !== "United Kingdom" ? esc(c.country_of_origin) : "")}
       ${row("Industry", c.sic?.length ? `<ul>${c.sic.map((s) => `<li>${esc(s.code)}${s.description ? " &ndash; " + esc(s.description) : ""}</li>`).join("")}</ul>` : "")}
       ${row("Registered office", addr)}
+      ${loc ? `<dt>Website</dt><dd id="osm-web"><span class="sub">Looking…</span></dd>` : ""}
       ${row("Previous names", c.previous_names?.length ? `<ul>${c.previous_names.map((n) => `<li>${esc(n)}</li>`).join("")}</ul>` : "")}
     </dl>
     <div class="actions">
       <a href="${esc(googleUrl(c.name, c.postcode))}" target="_blank" rel="noopener noreferrer">Search Google &nearr;</a>
       ${diveLink(c.name, "secondary", `Search &ldquo;<span class="dive-label">${esc(diveTerm())}</span>&rdquo; &nearr;`)}
-      <a href="${esc(c.ch_url)}" target="_blank" rel="noopener noreferrer" class="secondary">Companies House &nearr;</a>
+      ${extLink(chUrl(c.number), "Companies House", "Companies House record (opens a new tab)", "secondary")}
+      ${extLink(mapsUrl(c.name, c.postcode), "Google Maps", "Google Maps listing for this name and postcode (opens a new tab)", "secondary")}
+      ${extLink(streetViewUrl(c.location?.[0], c.location?.[1]), "Street View", "Street View near this postcode (opens a new tab)", "secondary")}
       ${loc ? `<button type="button" class="secondary" data-fly="${loc[0]},${loc[1]}">Zoom to location</button>` : ""}
     </div>`;
+
+  const slot = $("#osm-web");
+  if (slot) {
+    let hit = null;
+    await lookupWebsites(c.postcode, [c.number], {
+      isCurrent: () => slot.isConnected,   // false once another company or postcode is opened
+      onResults: (results) => { hit = results[c.number] || hit; },
+      onStatus: ({ live }) => {
+        const miss = live === "pending" ? "Not in the local data. Checking OpenStreetMap live…"
+          : live?.status === "unavailable" ? `Not found locally, and the live OpenStreetMap lookup is unavailable (${live.reason || "no reason given"}).`
+          : "Not found in OpenStreetMap or Overture. That does not mean there is no website.";
+        slot.innerHTML = hit
+          ? `${siteLink(hit)}<div class="sub">From ${esc(SITE_SOURCE[hit.source] || "open data")}${hit.match === "likely" ? ", name only partly matches" : ""}</div>`
+          : `<span class="sub">${esc(miss)}</span>`;
+      },
+    });
+  }
 }
 
 // ---------------------------------------------------------------------------- search
@@ -435,18 +653,35 @@ function initSearch() {
     const r = results[i];
     if (!r) return;
     close();
+    if (r.kind === "postcode") return goToPostcode(r);
     input.value = r.name;
     if (r.lat != null) map.flyTo({ center: [r.lng, r.lat], zoom: 16, padding: panelPadding(), duration: 900 });
     openCompany(r.number);
   };
   const paint = () => {
     list.innerHTML = results.length ? results.map((r, i) => `
-      <li role="option" data-i="${i}" aria-selected="${i === active}">
+      <li role="option" data-i="${i}" aria-selected="${i === active}">${r.kind === "postcode" ? `
+        <div><b>${esc(r.code)}</b></div>
+        <div class="sub">${esc(r.level_name)} · ${num(r.n)} ${r.n === 1 ? "company" : "companies"}${r.note ? " · " + esc(r.note) : ""}</div>` : `
         <div>${esc(r.name)}</div>
-        <div class="sub">${esc(r.number)} · ${esc(r.status)}${r.postcode ? " · " + esc(r.postcode) : ""}${r.lat == null ? " · not on map" : ""}</div>
+        <div class="sub">${esc(r.number)} · ${esc(r.status)}${r.postcode ? " · " + esc(r.postcode) : ""}${r.lat == null ? " · not on map" : ""}</div>`}
       </li>`).join("") : `<li class="empty">No matches</li>`;
     list.hidden = false;
   };
+
+  // A postcode result moves the map there. A whole postcode also opens its company list, as clicking its
+  // pin does; an area, district or sector zooms to the level where its own bubbles start.
+  function goToPostcode(r) {
+    input.value = r.code;
+    const c = [r.lng, r.lat];
+    if (r.level === 3) {
+      setHighlight(c);
+      map.flyTo({ center: c, zoom: 16, padding: panelPadding(), duration: 900 });
+      openPlace(r.code, c);
+    } else {
+      map.flyTo({ center: c, zoom: levelStarts[r.level] + 0.3, duration: 900 });
+    }
+  }
 
   const run = debounce(async () => {
     const q = input.value.trim();
@@ -481,7 +716,13 @@ function initSearch() {
 }
 
 // ----------------------------------------------------------------------------- init
-function renderFooter(meta) {
+function renderFooter(meta, sites = {}) {
+  const from = [];
+  if (sites.osm) from.push(`OpenStreetMap data &copy; OpenStreetMap contributors, ODbL (extract dated ${esc(sites.osm.data_date || sites.osm.built || "unknown")})`);
+  if (sites.overture) from.push(`${esc(sites.overture.sources || "Overture Maps places")} &copy; Overture Maps Foundation (mostly CDLA-Permissive-2.0, some Apache-2.0 and CC0)`);
+  if (sites.live) from.push("live OpenStreetMap queries through the Overpass API");
+  const siteText = from.length ? `Website links come from ${from.join("; ")}.`
+    : "No website database is built yet, so website links are unavailable (see the README).";
   const mapped = Number(meta.companies_mapped), total = Number(meta.companies_total);
   const lost = Number(meta.companies_no_postcode) + Number(meta.companies_no_coordinates);
   $("#foot").innerHTML = `<details>
@@ -490,7 +731,7 @@ function renderFooter(meta) {
     Company data: Companies House, Open Government Licence v3.0 (source file ${esc(meta.source_companies || "")}).
     Postcode locations: ONS Postcode Directory (${esc(meta.source_onspd || "")}); contains OS data &copy; Crown copyright
     and database right, Royal Mail data &copy; Royal Mail copyright and database right, source: Office for National
-    Statistics, OGL v3.0. Map &copy; OpenStreetMap contributors, OpenFreeMap.</p></details>`;
+    Statistics, OGL v3.0. Map &copy; OpenStreetMap contributors, OpenFreeMap. ${siteText}</p></details>`;
 }
 
 function showFatal(msg) {
@@ -510,16 +751,15 @@ async function init() {
     return;
   }
   legend = res.legend;
+  industry = indexIndustry(res.industry);
   levelStarts = res.levels;
-  renderFooter(res.meta);
+  websiteSources = res.websites || {};
+  renderFooter(res.meta, websiteSources);
 
   state.colourBy = hash.by || "size";
   state.active = hash.active;
   state.hideCrowded = hash.hide;
-  for (const f of FACETS) {
-    const all = legend[f.key].map((x) => x.id);
-    state.sel[f.key] = new Set(hash.sel[f.key] ? hash.sel[f.key].filter((i) => all.includes(i)) : all);
-  }
+  for (const f of FACETS) state.sel[f.key] = decodeSel(f, hash.raw[f.key]);
   buildFilters();
   $("#f-active").checked = state.active;
   $("#f-crowded").checked = state.hideCrowded;

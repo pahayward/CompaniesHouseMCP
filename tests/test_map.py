@@ -27,7 +27,8 @@ GEO = {
     "BT1 1AA": (99.999999, 0.0),  # ONSPD placeholder for "no coordinates"
 }
 SIC_SAMPLES = ["62012 - Business and domestic software development", "47110 - Retail", "99999 - Dormant Company",
-               "None Supplied", "7499 - Non-trading company", "99000 - Activities of extraterritorial"]
+               "None Supplied", "7499 - Non-trading company", "99000 - Activities of extraterritorial",
+               "04000 - Not a SIC 2007 division", "62012"]  # the last two must not count as codes
 
 
 def make_companies(path):
@@ -101,16 +102,71 @@ class Bands(unittest.TestCase):
             got = {r[0] for r in db.execute(f"SELECT category FROM companies WHERE {clause}", args)}
             self.assertTrue({c for c in ltypes if bands.ltype_of(c) == i} <= got, i)
             self.assertTrue(all(bands.ltype_of(c) == i for c in got if c in ltypes), i)
-        for i in range(len(bands.SIC)):
-            clause, args = bands.sic_sql((i,))
+        # Every kind of industry token must select the same samples in Python as in SQL.
+        tokens = [k for k, _, _ in bands._SECTIONS] + ["_", "62", "47", "62012", "47110", "62011", "99"]
+        for t in tokens:
+            ranges = bands.sic_ranges([t])
+            clause, args = bands.sic_sql(ranges)
             got = {r[0] for r in db.execute(f"SELECT sic1 FROM companies WHERE {clause}", args)}
-            self.assertEqual({s for s in SIC_SAMPLES if bands.sic_of(s) == i}, got & set(SIC_SAMPLES), i)
+            want = {s for s in SIC_SAMPLES if any(lo <= bands.sic_code(s) <= hi for lo, hi in ranges)}
+            self.assertEqual(want, got & set(SIC_SAMPLES), t)
 
     def test_sic_sections(self):
         self.assertEqual(bands.SIC[bands.sic_of("62012 - x")][0][0], "J")
         self.assertEqual(bands.SIC[bands.sic_of("99000 - x")][0][0], "U")
-        for s in ("99999 - Dormant Company", "None Supplied", "7499 - Non-trading company", ""):
+        for s in ("99999 - Dormant Company", "None Supplied", "7499 - Non-trading company", "",
+                  "04000 - Not a SIC 2007 division", "62012"):
             self.assertEqual(bands.sic_of(s), bands.SIC_NONE, s)
+
+    def test_sic_codes(self):
+        self.assertEqual(bands.sic_code("62012 - Business and domestic software development"), 62012)
+        self.assertEqual(bands.sic_code("01110 - Growing of cereals"), 1110)
+        for s in ("99999 - Dormant Company", "None Supplied", "7499 - Non-trading company", "", None,
+                  "04000 - x", "62012", "abcde - x", "62012-x"):
+            self.assertEqual(bands.sic_code(s), 0, s)
+
+    def test_every_division_belongs_to_a_section(self):
+        """Every division has a name, and every section division has one: no code can fall between the two."""
+        in_sections = {d for _, _, _, divs in bands.SIC for d in divs}
+        self.assertEqual(set(bands.DIVISIONS), in_sections)
+        for d in in_sections:
+            self.assertEqual(bands.section_of_code(d * 1000 + 999), bands._DIVISION_TO_SIC[d])
+
+    def test_sic_ranges(self):
+        r = bands.sic_ranges
+        self.assertEqual(r(["J"]), ((58000, 63999),))
+        self.assertEqual(r(["62"]), ((62000, 62999),))
+        self.assertEqual(r(["62012"]), ((62012, 62012),))
+        self.assertEqual(r(["_"]), ((0, 0),))
+        self.assertEqual(r(["62", "62012", "63"]), ((62000, 63999),))   # overlap and neighbours merge
+        self.assertEqual(r(["01", "02", "03"]), ((1000, 3999),))
+        self.assertEqual(r([]), ())
+        for bad in ("Z", "6", "620", "62 ", "04", "04000", "", "j", "٦٢"):
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                r([bad])
+
+    def test_sic_covers_all(self):
+        every = [k for k, _, _ in bands._SECTIONS] + ["_"]
+        self.assertTrue(bands.sic_covers_all(bands.sic_ranges(every)))
+        self.assertFalse(bands.sic_covers_all(bands.sic_ranges(every[:-1])))   # without "no industry"
+        self.assertFalse(bands.sic_covers_all(bands.sic_ranges(["A"])))
+        self.assertFalse(bands.sic_covers_all(()))
+
+    def test_industry_tree(self):
+        tree = bands.industry_tree([(62012, "Software", 5), (62020, "IT consultancy", 7), (47110, "Retail", 2)])
+        self.assertEqual([s["key"] for s in tree["sections"]], ["G", "J"])
+        j = tree["sections"][1]
+        self.assertEqual((j["n"], [d["code"] for d in j["divisions"]]), (12, ["62"]))
+        self.assertEqual([c["id"] for c in j["divisions"][0]["codes"]], [62012, 62020])
+        self.assertEqual(tree["none"]["label"], bands.SIC_NONE_LABEL)
+
+    def test_section_sql_matches_python(self):
+        db = sqlite3.connect(":memory:")
+        db.execute("CREATE TABLE facets (sic)")
+        codes = [0, 1110, 3999, 5000, 33999, 35000, 62012, 99000]
+        db.executemany("INSERT INTO facets VALUES (?)", [(c,) for c in codes])
+        got = dict(db.execute(f"SELECT sic, {bands.SIC_SECTION_SQL} FROM facets"))
+        self.assertEqual(got, {c: bands.section_of_code(c) for c in codes})
 
     def test_every_band_has_a_distinct_colour_and_label(self):
         for table in (bands.SIZE, bands.LTYPE, bands.SIC):
@@ -196,13 +252,69 @@ class Pipeline(unittest.TestCase):
     def test_other_filters(self):
         self.assertEqual(map_db.points(self.UK, 5, map_db.Filters(active=True))["total"], 5 + 2 + 1 + 4 + 210 + 3)
         self.assertEqual(map_db.points(self.UK, 5, map_db.Filters(hide_crowded=True))["total"], 5 + 2 + 1 + 3 + 4 + 3)
-        j = bands.sic_of(SIC_SAMPLES[0])
-        self.assertEqual(map_db.points(self.UK, 5, map_db.Filters(sic=(j,)))["total"], 5 + 1)  # S17 3GW + CF14 8LH
+
+    def test_industry_drill_down(self):
+        """Section, division and single-code filters all narrow the same facet rows."""
+        def total(*tokens, **kw):
+            f = map_db.Filters(sic=bands.sic_ranges(tokens), **kw)
+            return map_db.points(self.UK, 5, f)["total"]
+        self.assertEqual(total("J"), 5 + 1)            # 62012 at S17 3GW, plus the odd-category company at CF14 8LH
+        self.assertEqual(total("62"), 5 + 1)
+        self.assertEqual(total("62012"), 5 + 1)
+        self.assertEqual(total("62011"), 0)            # a real code nobody uses
+        self.assertEqual(total("63"), 0)               # a sibling division
+        self.assertEqual(total("G"), 3)                # 47110 retail, with and without the space in the postcode
+        self.assertEqual(total("47110"), 3)
+        self.assertEqual(total("U"), 2)                # 99000
+        self.assertEqual(total("_"), 3 + 4 + 210)      # dormant 99999, None Supplied, legacy 4-digit code
+        self.assertEqual(total("62012", "47110"), 5 + 1 + 3)
+        self.assertEqual(total("62012", size=(0,)), 5)  # combines with the other facets
+        self.assertEqual(total("62012", active=True), 5 + 1)
+        every = [k for k, _, _ in bands._SECTIONS] + ["_"]
+        self.assertEqual(total(*every), self.total_mapped)   # all sections and "none" is no filter
+        none = map_db.points(self.UK, 5, map_db.Filters(sic=()))
+        self.assertEqual(none["features"], [])
+        r = map_db.points((-2.0, 53.0, -1.0, 54.0), 15, map_db.Filters(sic=bands.sic_ranges(["47110"])))
+        self.assertEqual({f["properties"]["code"]: f["properties"]["n"] for f in r["features"]}, {"S17 3GW": 3})
+
+    total_mapped = 5 + 2 + 1 + 3 + 4 + 210 + 3
+
+    def test_sic_codes_table_and_tree(self):
+        codes = {c: (label, n) for c, label, n in map_db.conn().execute("SELECT code, label, n FROM sic_codes")}
+        self.assertEqual(codes, {62012: ("Business and domestic software development", 5 + 1),
+                                 47110: ("Retail", 3), 99000: ("Activities of extraterritorial", 2)})
+        tree = map_db.industry()
+        self.assertEqual([s["key"] for s in tree["sections"]], ["G", "J", "U"])
+        self.assertEqual(tree["sections"][1]["divisions"][0]["codes"][0],
+                         {"id": 62012, "label": "Business and domestic software development", "n": 6})
+
+    def test_old_map_db_is_refused(self):
+        """A map.db from before industry codes (no sic_scheme in meta) must not be read as if it had them."""
+        path = os.path.join(self.tmp.name, "old.db")
+        old = sqlite3.connect(path)
+        old.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)")
+        old.commit()
+        old.close()
+        real = map_db.MAP_DB_PATH, getattr(map_db._local, "db", None)
+        try:
+            map_db._local.__dict__.clear()
+            map_db.MAP_DB_PATH = path
+            with self.assertRaisesRegex(map_db.MapNotBuilt, "Rebuild"):
+                map_db.conn()
+        finally:
+            map_db.MAP_DB_PATH = real[0]
+            map_db._local.__dict__.clear()
+            if real[1] is not None:
+                map_db._local.db = real[1]
 
     def test_colour_by_dominant(self):
         r = map_db.points(self.UK, 5, map_db.Filters(), colour="size")
         s = next(f for f in r["features"] if f["properties"]["code"] == "S")
         self.assertEqual(s["properties"]["dom"], 0)  # 5 micro beats 3 small/4 full/3 dormant
+        # Industry colours by section even though facets hold codes: S has 5 J, 3 G and 3 + 4 with no industry.
+        r = map_db.points(self.UK, 5, map_db.Filters(), colour="sic")
+        dom = {f["properties"]["code"]: f["properties"]["dom"] for f in r["features"]}
+        self.assertEqual(dom, {"S": bands.SIC_NONE, "EC": bands.SIC_NONE, "CF": 20})   # CF: two U beat one J
 
     def test_bbox_limits_results(self):
         r = map_db.points((-2.0, 53.0, -1.0, 54.0), 9, map_db.Filters())
@@ -233,6 +345,49 @@ class Pipeline(unittest.TestCase):
         self.assertTrue(all(c["size"] == "Micro" for c in micro["companies"]))
         self.assertEqual(map_db.companies_at("S17 3GX", map_db.Filters(active=True))["total"], 0)
         self.assertIsNone(map_db.companies_at("nonsense", map_db.Filters()))
+
+    def test_find_postcodes(self):
+        def find(text, **kw):
+            return [(r["code"], r["level"]) for r in map_db.find_postcodes(text, **kw)]
+        # a whole postcode, however it is typed
+        for typed in ("S17 3GW", "s17 3gw", "S173GW", "  s17   3gw "):
+            self.assertEqual(find(typed), [("S17 3GW", 3)], typed)
+        r = map_db.find_postcodes("EC1V2NX")[0]
+        self.assertEqual((r["code"], r["n"], r["note"], r["kind"]), ("EC1V 2NX", 210, None, "postcode"))
+        self.assertAlmostEqual(r["lat"], 51.527, places=2)
+        # the start of one: the exact place first, then the places under it
+        self.assertEqual(find("S17"), [("S17", 1)])
+        self.assertEqual(find("S1"), [("S1", 1), ("S17", 1)])        # S17's 11 companies would beat S1's 4 without "exact first"
+        self.assertEqual(find("EC"), [("EC", 0), ("EC1V", 1)])
+        self.assertEqual(find("S17 3"), [("S17 3", 2), ("S17 3GW", 3), ("S17 3GX", 3)])   # busiest unit first
+        self.assertEqual(find("S17 3G"), [("S17 3GW", 3), ("S17 3GX", 3)])
+        self.assertEqual(find("S173"), [("S17 3", 2), ("S17 3GW", 3), ("S17 3GX", 3)])    # no space: sector S17 3
+        self.assertEqual(find("S17 3", limit=2), [("S17 3", 2), ("S17 3GW", 3)])
+        # a real postcode nobody is registered at falls back to its sector, then district, then area
+        r = map_db.find_postcodes("S17 3ZZ")[0]
+        self.assertEqual((r["code"], r["level"], r["note"]), ("S17 3", 2, "No companies are registered at S17 3ZZ"))
+        self.assertEqual(map_db.find_postcodes("S17 9ZZ")[0]["code"], "S17")
+        self.assertEqual(map_db.find_postcodes("S99 9ZZ")[0]["code"], "S")
+        # nothing for text that is not a postcode, a postcode in the ONSPD with a placeholder location, or an unknown one
+        for text in ("acme ltd", "S1 plumbing", "62012", "", "ZZ9 9ZZ", "BT1 1AA", "S17 3GWX", "A1 B2 C3"):
+            self.assertEqual(find(text), [], text)
+        self.assertEqual(find("S")[0], ("S", 0))   # one letter is a valid start (the API asks for two characters)
+
+    def test_search_endpoint(self):
+        """Called as a function, not over HTTP: a test client's worker thread would keep the temp db open."""
+        import map_app
+        from unittest import mock
+        fake = {"number": "00000001", "name": "CO 1", "status": "Active", "postcode": "S17 3GW", "post_town": "Town"}
+        # the synthetic companies.db has no name index, so stand in for the name search
+        with mock.patch.object(map_app.companies_db, "search", side_effect=lambda q, n: [fake] if q == "CO 1" else []):
+            r = map_app.search("s17 3gw", 8)
+            self.assertEqual([(x["kind"], x.get("code")) for x in r], [("postcode", "S17 3GW")])
+            r = map_app.search("CO 1", 8)
+            self.assertEqual([(x["kind"], x["name"]) for x in r], [("company", "CO 1")])
+            self.assertAlmostEqual(r[0]["lat"], 53.329, places=2)   # the company's postcode location
+            r = map_app.search("EC", 3)
+            self.assertEqual(r[0]["code"], "EC")
+            self.assertLessEqual(len(r), 3)
 
     def test_locate(self):
         lat, lng = map_db.locate("EC1V2NX")

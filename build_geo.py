@@ -56,11 +56,16 @@ CREATE TABLE facets (
     place_id INTEGER NOT NULL,
     size     INTEGER NOT NULL,
     ltype    INTEGER NOT NULL,
-    sic      INTEGER NOT NULL,
+    sic      INTEGER NOT NULL,   -- 5-digit SIC 2007 code of the first SIC code; 0 = no usable industry
     active   INTEGER NOT NULL,
     crowded  INTEGER NOT NULL,
     n        INTEGER NOT NULL,
     PRIMARY KEY (place_id, size, ltype, sic, active, crowded)
+) WITHOUT ROWID;
+CREATE TABLE sic_codes (          -- the codes in use, for the industry tree in the layer panel
+    code  INTEGER PRIMARY KEY,
+    label TEXT    NOT NULL,
+    n     INTEGER NOT NULL        -- companies with this code that are on the map
 ) WITHOUT ROWID;
 CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);
 """
@@ -77,19 +82,18 @@ def stage_companies(src, db):
     s = sqlite3.connect(pathlib.Path(src).resolve().as_uri() + "?mode=ro", uri=True)
     total = s.execute("SELECT COUNT(*) FROM companies").fetchone()[0]
     cur = s.execute(f"""
-        SELECT postcode, accounts_category, category, {bands.SIC_DIV_SQL}, {bands.ACTIVE_SQL}, COUNT(*)
+        SELECT postcode, accounts_category, category, {bands.SIC_CODE_SQL}, {bands.ACTIVE_SQL}, COUNT(*)
         FROM companies GROUP BY 1, 2, 3, 4, 5""")
     no_postcode, batch = 0, []
     last_raw = last_pc = None
     with tqdm(total=total, unit="co", unit_scale=True, desc="Companies") as bar:
-        for raw, acc, cat, div, active, n in cur:
+        for raw, acc, cat, sic, active, n in cur:
             if raw != last_raw:
                 last_raw, last_pc = raw, norm_pc(raw)
             if last_pc is None:
                 no_postcode += n
             else:
-                batch.append((last_pc, bands.size_of(acc), bands.ltype_of(cat),
-                              bands.sic_of_division(div), active, n))
+                batch.append((last_pc, bands.size_of(acc), bands.ltype_of(cat), sic, active, n))
                 if len(batch) >= 100_000:
                     db.executemany("INSERT INTO st.stage VALUES (?,?,?,?,?,?)", batch)
                     batch.clear()
@@ -98,6 +102,25 @@ def stage_companies(src, db):
     s.close()
     db.commit()
     return total, no_postcode
+
+
+def load_sic_codes(src, db):
+    """Fill sic_codes: every SIC code in use, with Companies House's own wording and the count on the map.
+
+    Needs places (level 3) and st.stage to be built already; counts only companies that were placed.
+    """
+    s = sqlite3.connect(pathlib.Path(src).resolve().as_uri() + "?mode=ro", uri=True)
+    labels = {}
+    for text, in s.execute("SELECT DISTINCT sic1 FROM companies WHERE sic1 GLOB '[0-9][0-9][0-9][0-9][0-9] - *'"):
+        code = bands.sic_code(text)
+        if code:
+            labels[code] = text.partition(" - ")[2].strip() or f"{code:05d}"
+    s.close()
+    rows = db.execute("""SELECT s.sic, SUM(s.n) FROM st.stage s
+                         JOIN places u ON u.level = 3 AND u.code = s.pc WHERE s.sic <> 0 GROUP BY s.sic""").fetchall()
+    db.executemany("INSERT INTO sic_codes VALUES (?, ?, ?)",
+                   [(code, labels.get(code, f"{code:05d}"), n) for code, n in rows])
+    return len(rows)
 
 
 # ----------------------------------------------------------------------- ONSPD reader
@@ -216,6 +239,10 @@ def build(onspd, companies=DEFAULT_SRC, out=DEFAULT_OUT, crowded=CROWDED):
         counts = dict(db.execute("SELECT level, COUNT(*) FROM places GROUP BY level"))
         print(f"places by level {counts}; {mapped:,} companies placed ({time.time() - t:.0f}s)")
 
+        n_codes = load_sic_codes(companies, db)
+        db.commit()
+        print(f"{n_codes} SIC codes in use")
+
         t = step("Building facet counts (unit level)")
         db.execute("""
             INSERT INTO facets
@@ -251,6 +278,7 @@ def build(onspd, companies=DEFAULT_SRC, out=DEFAULT_OUT, crowded=CROWDED):
             "companies_no_coordinates": total - no_postcode - mapped,
             "places_by_level": counts,
             "crowded_threshold": crowded,
+            "sic_scheme": bands.SIC_SCHEME,
             "source_companies": os.path.basename(companies),
             "source_onspd": os.path.basename(onspd),
         }

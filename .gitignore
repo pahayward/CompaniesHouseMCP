@@ -6,7 +6,11 @@
 init_*/
 map.db.new
 map.db.stage
+osm_web.db.new
+overture_web.db.new
 ONSPD*/
+OSM_*/
+*.pbf
 
 # Python
 __pycache__/
@@ -20,3 +24,4 @@ venv/
 .idea/
 .DS_Store
 Thumbs.db
+!data/*.csv

@@ -8,6 +8,7 @@ the same tables, so they cannot drift apart.
 Rebuild map.db after changing a mapping (the facets are stored as small integers).
 """
 import colorsys
+import re
 
 # --------------------------------------------------------------------------- size
 # id -> (label, colour, hint, raw accounts_category values). The last band is also the
@@ -55,9 +56,58 @@ LTYPE = [
 LTYPE_OTHER = len(LTYPE) - 1
 
 # ------------------------------------------------------------------------ industry
-# SIC 2007 sections by two-digit division. Only valid 5-digit SIC 2007 codes are used; the old
-# 4-digit SIC 2003 codes mean something different, and "None Supplied" / 99999 (dormant) carry no
-# industry, so those all land in the last group.
+# SIC 2007 has three levels the map can drill through: section (A-U) > division (two digits) > code
+# (five digits, as Companies House prints them). Only the first SIC code of a company counts. Only valid
+# 5-digit SIC 2007 codes are used; the old 4-digit SIC 2003 codes mean something different, and
+# "None Supplied" / 99999 (dormant) carry no industry, so those all land in the last group.
+#
+# map.db stores the code itself as an integer (62012; 0 for "no usable industry"). A section, a division
+# and a single code are then all numeric ranges, which is how filters are expressed (see sic_ranges).
+SIC_SCHEME = "code5"   # written to map.db's meta so an older map.db (section ids) is not misread
+SIC_NONE_CODE = 0
+
+DIVISIONS = {
+    1: "Crop and animal production, hunting and related service activities", 2: "Forestry and logging",
+    3: "Fishing and aquaculture", 5: "Mining of coal and lignite", 6: "Extraction of crude petroleum and natural gas",
+    7: "Mining of metal ores", 8: "Other mining and quarrying", 9: "Mining support service activities",
+    10: "Manufacture of food products", 11: "Manufacture of beverages", 12: "Manufacture of tobacco products",
+    13: "Manufacture of textiles", 14: "Manufacture of wearing apparel", 15: "Manufacture of leather and related products",
+    16: "Manufacture of wood and of products of wood and cork, except furniture", 17: "Manufacture of paper and paper products",
+    18: "Printing and reproduction of recorded media", 19: "Manufacture of coke and refined petroleum products",
+    20: "Manufacture of chemicals and chemical products",
+    21: "Manufacture of basic pharmaceutical products and preparations", 22: "Manufacture of rubber and plastic products",
+    23: "Manufacture of other non-metallic mineral products", 24: "Manufacture of basic metals",
+    25: "Manufacture of fabricated metal products, except machinery", 26: "Manufacture of computer, electronic and optical products",
+    27: "Manufacture of electrical equipment", 28: "Manufacture of machinery and equipment n.e.c.",
+    29: "Manufacture of motor vehicles, trailers and semi-trailers", 30: "Manufacture of other transport equipment",
+    31: "Manufacture of furniture", 32: "Other manufacturing", 33: "Repair and installation of machinery and equipment",
+    35: "Electricity, gas, steam and air conditioning supply", 36: "Water collection, treatment and supply", 37: "Sewerage",
+    38: "Waste collection, treatment and disposal; materials recovery", 39: "Remediation and other waste management services",
+    41: "Construction of buildings", 42: "Civil engineering", 43: "Specialised construction activities",
+    45: "Wholesale and retail trade and repair of motor vehicles", 46: "Wholesale trade, except motor vehicles",
+    47: "Retail trade, except motor vehicles", 49: "Land transport and transport via pipelines", 50: "Water transport",
+    51: "Air transport", 52: "Warehousing and support activities for transportation", 53: "Postal and courier activities",
+    55: "Accommodation", 56: "Food and beverage service activities", 58: "Publishing activities",
+    59: "Film, video, television, sound recording and music publishing", 60: "Programming and broadcasting activities",
+    61: "Telecommunications", 62: "Computer programming, consultancy and related activities", 63: "Information service activities",
+    64: "Financial service activities, except insurance and pension funding",
+    65: "Insurance, reinsurance and pension funding", 66: "Activities auxiliary to financial services and insurance",
+    68: "Real estate activities", 69: "Legal and accounting activities",
+    70: "Head offices and management consultancy", 71: "Architectural and engineering activities; technical testing",
+    72: "Scientific research and development", 73: "Advertising and market research",
+    74: "Other professional, scientific and technical activities", 75: "Veterinary activities",
+    77: "Rental and leasing activities", 78: "Employment activities", 79: "Travel agency, tour operator and reservation services",
+    80: "Security and investigation activities", 81: "Services to buildings and landscape activities",
+    82: "Office administrative and business support activities", 84: "Public administration and defence; social security",
+    85: "Education", 86: "Human health activities", 87: "Residential care activities",
+    88: "Social work activities without accommodation", 90: "Creative, arts and entertainment activities",
+    91: "Libraries, archives, museums and other cultural activities", 92: "Gambling and betting activities",
+    93: "Sports, amusement and recreation activities", 94: "Activities of membership organisations",
+    95: "Repair of computers and personal and household goods", 96: "Other personal service activities",
+    97: "Households as employers of domestic personnel", 98: "Households producing goods and services for own use",
+    99: "Extraterritorial organisations and bodies",
+}
+
 _SECTIONS = [
     ("A", "Agriculture, forestry and fishing", [(1, 3)]),
     ("B", "Mining and quarrying", [(5, 9)]),
@@ -110,29 +160,40 @@ def ltype_of(category):
     return _LTYPE_TO_ID.get((category or "").strip(), LTYPE_OTHER)
 
 
-def sic_division(sic_text):
-    """Two-digit division of a valid 5-digit SIC 2007 code, else '' (none / dormant / legacy)."""
-    code = (sic_text or "").partition(" - ")[0].strip()
-    if len(code) != 5 or not code.isdigit() or code == "99999":
-        return ""
-    return code[:2]
+_SIC_TEXT = re.compile(r"[0-9]{5} - ")
 
 
-def sic_of_division(div):
-    return _DIVISION_TO_SIC.get(int(div), SIC_NONE) if div else SIC_NONE
+def sic_code(sic_text):
+    """Integer 5-digit SIC 2007 code of a Companies House SIC string ("62012 - Business and ..."), or 0
+    (SIC_NONE_CODE) for none / dormant (99999) / legacy 4-digit / a division SIC 2007 does not have."""
+    text = sic_text or ""
+    if not _SIC_TEXT.match(text) or text.startswith("99999"):
+        return SIC_NONE_CODE
+    code = int(text[:5])
+    return code if code // 1000 in DIVISIONS else SIC_NONE_CODE
+
+
+def section_of_code(code):
+    """Section id (an index into SIC) of an integer SIC code."""
+    return _DIVISION_TO_SIC[code // 1000] if code else SIC_NONE
 
 
 def sic_of(sic_text):
-    return sic_of_division(sic_division(sic_text))
+    return section_of_code(sic_code(sic_text))
 
 
 def is_active(status):
     return (status or "").startswith("Active")
 
 
-# SQL equivalent of sic_division(), usable in a GROUP BY over the companies table.
-SIC_DIV_SQL = ("CASE WHEN sic1 GLOB '[0-9][0-9][0-9][0-9][0-9] - *' AND sic1 NOT LIKE '99999%' "
-               "THEN substr(sic1,1,2) ELSE '' END")
+# SQL equivalent of sic_code(), usable in a WHERE or GROUP BY over the companies table.
+_KNOWN_DIVISIONS = ",".join(f"'{d:02d}'" for d in sorted(DIVISIONS))
+SIC_CODE_SQL = ("CASE WHEN sic1 GLOB '[0-9][0-9][0-9][0-9][0-9] - *' AND sic1 NOT LIKE '99999%' "
+                f"AND substr(sic1,1,2) IN ({_KNOWN_DIVISIONS}) THEN CAST(substr(sic1,1,5) AS INTEGER) ELSE 0 END")
+# Section id of the integer code held in the facets table's `sic` column (for "colour by industry").
+SIC_SECTION_SQL = (f"CASE WHEN sic = 0 THEN {SIC_NONE} "
+                   + " ".join(f"WHEN sic < {(rng[-1][1] + 1) * 1000} THEN {i}" for i, (_, _, rng) in enumerate(_SECTIONS))
+                   + f" ELSE {SIC_NONE} END")
 ACTIVE_SQL = "CASE WHEN status LIKE 'Active%' THEN 1 ELSE 0 END"
 
 # ------------------------------------------------- band ids -> SQL on `companies`
@@ -171,17 +232,64 @@ def ltype_sql(ids):
     return _or(parts), args
 
 
-def sic_sql(ids):
-    divs = [d for i in ids if i != SIC_NONE for d in SIC[i][3]]
-    parts, args = [], []
-    if divs:
-        parts.append(f"({SIC_DIV_SQL}) IN ({','.join('?' * len(divs))})")
-        args += [f"{d:02d}" for d in divs]
-    if SIC_NONE in ids:
-        every = [f"{d:02d}" for d in _DIVISION_TO_SIC]
-        parts.append(f"({SIC_DIV_SQL}) NOT IN ({','.join('?' * len(every))})")
-        args += every
-    return _or(parts), args
+_SECTION_RANGE = {k: (rng[0][0] * 1000, rng[-1][1] * 1000 + 999) for k, _, rng in _SECTIONS}
+
+
+def sic_ranges(tokens):
+    """Industry tokens -> merged, sorted tuple of inclusive (low, high) integer code ranges.
+
+    A token is a section letter ("J"), a two-digit division ("62"), a five-digit code ("62012") or "_" for
+    companies with no usable industry. Raises ValueError for anything else.
+    """
+    out = []
+    for t in tokens:
+        if t == "_":
+            out.append((SIC_NONE_CODE, SIC_NONE_CODE))
+        elif t in _SECTION_RANGE:
+            out.append(_SECTION_RANGE[t])
+        elif t.isascii() and t.isdigit() and len(t) == 2 and int(t) in DIVISIONS:
+            out.append((int(t) * 1000, int(t) * 1000 + 999))
+        elif t.isascii() and t.isdigit() and len(t) == 5 and int(t) // 1000 in DIVISIONS:
+            out.append((int(t), int(t)))
+        else:
+            raise ValueError(f"unknown industry token {t!r}")
+    merged = []
+    for lo, hi in sorted(out):
+        if merged and lo <= merged[-1][1] + 1:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], hi))
+        else:
+            merged.append((lo, hi))
+    return tuple(merged)
+
+
+def sic_covers_all(ranges):
+    """True when `ranges` take in every section and the "no industry" bucket, i.e. no restriction."""
+    need = [(SIC_NONE_CODE, SIC_NONE_CODE)] + list(_SECTION_RANGE.values())
+    return all(any(a <= lo and hi <= b for a, b in ranges) for lo, hi in need)
+
+
+def sic_sql(ranges, col=SIC_CODE_SQL):
+    """WHERE fragment (clause, params) selecting codes inside the ranges. `col` is an expression
+    yielding the integer code: the default reads a companies row, "sic" reads the facets table."""
+    if not ranges:
+        return "0", []
+    return ("(" + " OR ".join(f"{col} BETWEEN ? AND ?" for _ in ranges) + ")",
+            [v for r in ranges for v in r])
+
+
+def industry_tree(codes):
+    """Section > division > code tree for the layer panel, from (code, label, count) rows."""
+    by_division = {}
+    for code, label, n in sorted(codes):
+        by_division.setdefault(code // 1000, []).append({"id": code, "label": label, "n": n})
+    sections = []
+    for i, (key, name, _) in enumerate(_SECTIONS):
+        divisions = [{"code": f"{d:02d}", "label": DIVISIONS[d], "n": sum(c["n"] for c in by_division[d]),
+                      "codes": by_division[d]} for d in SIC[i][3] if d in by_division]
+        if divisions:
+            sections.append({"key": key, "label": name, "colour": SIC[i][1],
+                             "n": sum(d["n"] for d in divisions), "divisions": divisions})
+    return {"sections": sections, "none": {"label": SIC_NONE_LABEL, "colour": SIC[SIC_NONE][1]}}
 
 
 def _or(parts):

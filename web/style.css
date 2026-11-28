@@ -69,6 +69,26 @@ details.group[open] > summary h2::after { content: " \25B4"; }
 }
 .group.by .sw { background: var(--c); border-color: var(--c); }
 
+/* Industry tree: section > division > code. Each branch is a <details>; the chevron is the summary's
+   own marker area, the label inside it ticks the box without toggling the branch. */
+.tree details.node > summary { display: flex; align-items: flex-start; list-style: none; cursor: pointer; }
+.tree details.node > summary::-webkit-details-marker { display: none; }
+.tree details.node > summary::before {
+  content: "\25B8"; flex: none; width: 18px; padding-top: 3px; text-align: center;
+  color: var(--muted); font-size: 11px; line-height: 1.6; transition: transform .12s;
+}
+.tree details.node[open] > summary::before { transform: rotate(90deg); }
+.tree details.node > summary > .opt { flex: 1; min-width: 0; }
+.tree .opt { align-items: flex-start; }
+.tree .opt input { margin-top: 2px; }
+.tree .opt .sw { margin-top: 3px; }
+.tree .opt .cnt { padding-top: 1px; font-variant-numeric: tabular-nums; }
+.tree .opt .code { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+.tree .kids { margin-left: 8px; padding-left: 8px; border-left: 1px solid var(--line); }
+.tree .opt.leaf { padding-left: 18px; }
+.tree .opt.none { padding-left: 18px; margin-top: 2px; }
+.tree input:indeterminate { accent-color: var(--accent); }
+
 .seg { display: flex; border: 1px solid var(--line); border-radius: var(--radius); overflow: hidden; }
 .seg label { flex: 1; text-align: center; cursor: pointer; }
 .seg input { position: absolute; opacity: 0; pointer-events: none; }
@@ -107,12 +127,21 @@ details.group[open] > summary h2::after { content: " \25B4"; }
 .back:hover { text-decoration: underline; }
 
 .co-row { display: flex; gap: 6px; margin-top: 6px; }
-.co {
-  display: block; flex: 1; min-width: 0; text-align: left; font: inherit; color: inherit; cursor: pointer;
-  padding: 9px 10px; background: var(--panel);
-  border: 1px solid var(--line); border-radius: var(--radius);
+.co-main {
+  flex: 1; min-width: 0; display: flex; flex-direction: column;
+  background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius);
 }
-.co:hover { border-color: var(--accent); }
+.co-main:hover, .co-main:focus-within { border-color: var(--accent); }
+.co {
+  display: block; flex: 1; width: 100%; text-align: left; font: inherit; color: inherit; cursor: pointer;
+  padding: 9px 10px 4px; background: none; border: 0; border-radius: var(--radius) var(--radius) 0 0;
+}
+.co-links { display: flex; flex-wrap: wrap; gap: 2px 12px; padding: 0 10px 8px; font-size: 12px; }
+.co-links a { color: var(--accent); text-decoration: none; white-space: nowrap; }
+.co-links a:hover, .co-links a:focus-visible { text-decoration: underline; }
+.co-links a.site, dd a.site { color: #166534; font-weight: 600; overflow-wrap: anywhere; }
+.co-links a.site.maybe, dd a.site.maybe { color: #92400e; }
+dd a.site { text-decoration: none; }
 .web-col { flex: none; width: 88px; display: flex; flex-direction: column; gap: 6px; }
 .web {
   flex: 1; display: flex; align-items: center; justify-content: center; min-width: 0; padding: 0 8px; white-space: nowrap;

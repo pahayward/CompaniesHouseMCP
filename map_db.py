@@ -3,6 +3,7 @@ import json
 import math
 import os
 import pathlib
+import re
 import sqlite3
 import threading
 from dataclasses import dataclass
@@ -18,8 +19,9 @@ MAP_DB_PATH = os.environ.get("MAP_DB", os.path.join(HERE, "map.db"))
 MAX_PLACES = 6000                  # most places returned for one viewport
 LEVEL_STARTS = (7.0, 10.0, 13.5)   # zoom at which district, sector and unit levels begin
 SNAP = (1.0, 0.25, 0.05, 0.01)     # bbox snap (degrees) per level, so nearby requests share a cache entry
-COLOUR_COL = {"size": "size", "type": "ltype", "sic": "sic"}
-NSIZE, NLTYPE, NSIC = len(bands.SIZE), len(bands.LTYPE), len(bands.SIC)
+# SQL for the facets column each "colour by" reads. Industry is stored as a 5-digit code but coloured by section.
+COLOUR_COL = {"size": "size", "type": "ltype", "sic": bands.SIC_SECTION_SQL}
+NSIZE, NLTYPE = len(bands.SIZE), len(bands.LTYPE)
 
 
 class MapNotBuilt(RuntimeError):
@@ -36,13 +38,25 @@ def conn():
             raise MapNotBuilt(f"{MAP_DB_PATH} not found. Build it with: python build_geo.py <ONSPD zip>")
         db = sqlite3.connect(pathlib.Path(MAP_DB_PATH).resolve().as_uri() + "?mode=ro", uri=True)
         db.execute("PRAGMA query_only=ON")
+        try:
+            scheme = db.execute("SELECT value FROM meta WHERE key = 'sic_scheme'").fetchone()
+        except sqlite3.Error:
+            scheme = None
+        if not scheme or scheme[0] != bands.SIC_SCHEME:   # an older build stored industry sections, not codes
+            db.close()
+            raise MapNotBuilt(f"{MAP_DB_PATH} was built before the industry drill-down existed. "
+                              "Rebuild it with: python build_geo.py <ONSPD zip>")
         _local.db = db
     return db
 
 
 @dataclass(frozen=True)
 class Filters:
-    """Selected band ids per facet. None means 'no restriction' (every band is on)."""
+    """Selected bands per facet. None means 'no restriction' (every band is on).
+
+    size and ltype are tuples of band ids. sic is a tuple of inclusive (low, high) SIC code ranges,
+    as made by bands.sic_ranges; the empty tuple means nothing is selected.
+    """
     size: tuple = None
     ltype: tuple = None
     sic: tuple = None
@@ -53,16 +67,24 @@ class Filters:
         return any(v is not None and len(v) == 0 for v in (self.size, self.ltype, self.sic))
 
     def _chosen(self):
-        for col, ids, n in (("size", self.size, NSIZE), ("ltype", self.ltype, NLTYPE), ("sic", self.sic, NSIC)):
+        """(facet, selection) for each facet that actually restricts anything."""
+        for col, ids, n in (("size", self.size, NSIZE), ("ltype", self.ltype, NLTYPE)):
             if ids is not None and len(ids) < n:  # every band selected is the same as no filter
                 yield col, ids
+        if self.sic is not None and not bands.sic_covers_all(self.sic):
+            yield "sic", self.sic
 
     def facet_sql(self):
         """AND-fragment (leading ' AND ') and params restricting rows of the facets table."""
         parts, args = [], []
         for col, ids in self._chosen():
-            parts.append(f"{col} IN ({','.join('?' * len(ids))})")
-            args += ids
+            if col == "sic":
+                clause, a = bands.sic_sql(ids, "sic")
+                parts.append(clause)
+                args += a
+            else:
+                parts.append(f"{col} IN ({','.join('?' * len(ids))})")
+                args += ids
         if self.active:
             parts.append("active = 1")
         if self.hide_crowded:
@@ -153,6 +175,57 @@ def locate(postcode):
     return (r[0], r[1]) if r else None
 
 
+LEVEL_NAMES = ("Postcode area", "Postcode district", "Postcode sector", "Postcode")
+# What a typed postcode, or the start of one, can look like: S, EC, S17, S17 3, s173g, EC1V 2NX, ec1v2nx.
+_TYPED_PC = re.compile(r"[A-Z]{1,2}|[A-Z]{1,2}[0-9][A-Z0-9]?(?: ?[0-9][A-Z]{0,2})?")
+_OUTWARD = re.compile(r"[A-Z]{1,2}[0-9][A-Z0-9]?")
+_BEYOND = "￿"   # sorts after every character a postcode can hold, so [p, p + _BEYOND) is "starts with p"
+
+
+def find_postcodes(text, limit=5):
+    """Places whose code starts with what was typed, best first; [] when the text is not postcode-like.
+
+    Handles all four levels (area S, district S17, sector S17 3, unit S17 3GW), upper or lower case, with or
+    without the space. A complete postcode nobody is registered at is answered with the nearest place that
+    does have companies (its sector, else district, else area) and a note saying so.
+    """
+    s = " ".join((text or "").upper().split())
+    if not _TYPED_PC.fullmatch(s):
+        return []
+    # Without a space the typing is ambiguous ("S173" is district S17 plus a sector digit, or sector S1 73...):
+    # try the text as it is and with a space after each plausible outward code.
+    variants = {s}
+    if " " not in s:
+        variants |= {s[:i] + " " + s[i:] for i in (2, 3, 4) if i < len(s) and s[i].isdigit() and _OUTWARD.fullmatch(s[:i])}
+    db = conn()
+    found = {}
+    for v in variants:
+        for level in ((2, 3) if " " in v else (0, 1)):
+            rows = db.execute(
+                """SELECT level, code, lat, lng, total FROM places
+                   WHERE level = ? AND code >= ? AND code < ? ORDER BY total DESC LIMIT ?""",
+                (level, v, v + _BEYOND, limit + 5)).fetchall()
+            for lv, code, lat, lng, total in rows:
+                found[(lv, code)] = {"kind": "postcode", "code": code, "level": lv, "level_name": LEVEL_NAMES[lv],
+                                     "n": total, "lat": lat, "lng": lng, "note": None, "_exact": code in variants}
+    out = sorted(found.values(), key=lambda r: (not r["_exact"], r["level"], -r["n"]))[:limit]
+
+    unit = norm_pc(s)
+    if unit and not any(r["level"] == 3 and r["code"] == unit for r in out):
+        district = unit.split(" ")[0]
+        area = re.match(r"[A-Z]+", unit).group()
+        for lv, code in ((2, unit[:-2]), (1, district), (0, area)):
+            r = db.execute("SELECT lat, lng, total FROM places WHERE level = ? AND code = ?", (lv, code)).fetchone()
+            if r:
+                out.insert(0, {"kind": "postcode", "code": code, "level": lv, "level_name": LEVEL_NAMES[lv], "n": r[2],
+                               "lat": r[0], "lng": r[1], "note": f"No companies are registered at {unit}"})
+                out = out[:limit]
+                break
+    for r in out:
+        r.pop("_exact", None)
+    return out
+
+
 def companies_at(postcode, f, limit=50, offset=0):
     """Companies registered at one unit postcode, filtered like the map layers.
 
@@ -188,3 +261,8 @@ def companies_at(postcode, f, limit=50, offset=0):
 
 def meta():
     return dict(conn().execute("SELECT key, value FROM meta").fetchall())
+
+
+def industry():
+    """The section > division > code tree for the layer panel, with how many companies are on the map."""
+    return bands.industry_tree(conn().execute("SELECT code, label, n FROM sic_codes").fetchall())

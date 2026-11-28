@@ -2,4 +2,5 @@ tqdm
 fastapi
 uvicorn
 mcp<2
-
+osmium  # only for build_osm_web.py
+duckdb  # only for build_overture_web.py

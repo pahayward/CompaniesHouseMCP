@@ -98,12 +98,38 @@ How it behaves:
   Click a bubble to zoom into it; click a postcode pin to list its companies, then click one for its record.
 - **Size** is the kind of accounts a company files (Micro, Small, Medium, Large/group, Dormant, No accounts yet).
   The bulk file has no headcount or turnover. The mapping lives in `bands.py`; edit it and rebuild `map.db`.
-- **Legal type** groups the Companies House company categories. **Industry** is the SIC 2007 section of the
-  first SIC code; dormant companies, "None Supplied" and old 4-digit codes have no industry.
+- **Legal type** groups the Companies House company categories. **Industry** is a tree built on the *first* SIC
+  code of each company: open a section (`J · Information and communication`) to see its divisions (`62 Computer
+  programming...`), and a division to see the individual 5-digit codes (`62012 Business and domestic software
+  development`). Tick any node to switch everything under it on or off; a half-ticked box means only part of
+  that branch is selected. The number beside a node is how many mapped companies carry that code. Dormant
+  companies (99999), "None Supplied" and old 4-digit codes have no industry and sit in the last row. The
+  selection is stored in the URL as the fewest tokens that describe it (`ind=J,47,78109`). `map.db` records
+  the full code per postcode, so a `map.db` built before this feature is refused with a "rebuild" message.
 - Pins are **registered office** addresses. Many companies are registered at an accountant or formation agent
   (one London postcode holds tens of thousands), so use "Hide mass-registration addresses" to filter those out.
-- The search box finds a company by name or number and jumps to its postcode. The URL hash records the view and
-  layers, so a link reproduces what you are looking at.
+- The search box finds a **postcode** or a company by name or number. Type a whole postcode (`S1 4DP`, `s14dp`) to
+  fly to it and open its company list, or the start of one (`S`, `S17`, `S17 3`) to zoom to that area, district
+  or sector. Postcode matches are listed above company matches. A real postcode with no registered companies
+  takes you to its sector instead, because only postcodes that companies use have coordinates. The URL hash
+  records the view and layers, so a link reproduces what you are looking at.
+- **Websites from open data.** Each company in a postcode list gets a green link when a place with a website and
+  a matching name is within 120 m of the postcode centre or recorded at the same postcode (amber with a `?` when
+  the name only partly matches). A missing link means "not in the open data", not "no website": in a random
+  sample about 8% of active companies get a link, and about a quarter of medium and large ones. Three sources are
+  tried in order, and a better ("exact") name match from a later source beats a weaker one from an earlier source:
+  1. **OpenStreetMap extract** (`osm_web.db`, local). Download an extract from
+     [Geofabrik](https://download.geofabrik.de/europe/) (Great Britain is about 2.2 GB; Northern Ireland is in
+     `ireland-and-northern-ireland`, about 0.4 GB), then `pip install osmium` and
+     `python build_osm_web.py great-britain-<date>.osm.pbf` (about a minute).
+  2. **Overture Maps places** (`overture_web.db`, local). `pip install duckdb` and
+     `python build_overture_web.py` fetches about 210 MB for Great Britain and Northern Ireland straight from
+     Overture's public store (a few minutes, writes about 0.5 GB). This source finds most of the links.
+  3. **Live OpenStreetMap** through the public Overpass API, asked only about companies the two local sources
+     missed, and only after the list has appeared. It is paced, backs off for a minute after a failure, and is
+     often at capacity. Set `MAP_LIVE_OSM=0` to switch it off.
+
+  Missing databases are skipped. Rebuild them to refresh the data.
 - The basemap comes from the free OpenFreeMap tile service (needs internet). Change `STYLE_URL` in `web/app.js`
   to use another MapLibre style.
 
@@ -119,6 +145,7 @@ Tests (synthetic data, never touches the real databases): `python -m unittest di
 | `mcp_server.py` / `api.py` | The two front ends |
 | `build_geo.py` / `bands.py` / `postcode.py` | Builds `map.db` (postcode coordinates and per-place counts); band definitions |
 | `map_db.py` / `map_app.py` / `web/` | Map query layer, its API server, and the MapLibre front end |
+| `webfind.py` / `build_osm_web.py` / `build_overture_web.py` | Matches company names to places with websites (local OpenStreetMap, local Overture, live OpenStreetMap); the two builders write `osm_web.db` and `overture_web.db` |
 
 - **Name search** uses an SQLite FTS5 trigram index, so it matches anywhere in a name (not just
   word starts) in milliseconds. Terms under 3 characters fall back to a prefix match.
